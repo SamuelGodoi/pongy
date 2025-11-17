@@ -1,0 +1,673 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pongy Controller</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; touch-action: none; overscroll-behavior: none; }
+      main { padding: 16px; min-height: 100vh; }
+      button { padding: 8px 12px; }
+      .status { margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Pongy Controller <span id="playerTag" style="font-size:0.8em;color:#0f0;"></span></h1>
+      <p id="room"></p>
+      <div id="manualFields" style="margin:6px 0; display:none;">
+        <div style="margin-bottom:4px;">Room code: <input id="roomInput" placeholder="e.g. ABC123" /></div>
+        <div>Token: <input id="tokenInput" placeholder="paste token" /></div>
+      </div>
+      <button id="connectBtn">Connect</button>
+      <button id="permBtn">Enable Motion</button>
+      <button id="calBtn">Calibrate Neutral</button>
+      <div style="margin-top:8px;">
+        Control Mode:
+        <select id="modeSelect">
+          <option value="motion">Motion (tilt)</option>
+          <option value="touch">Touch (swipe)</option>
+        </select>
+        <div id="swipeSensWrap" style="margin-top:8px;">
+          <label for="swipeSens">Swipe sensitivity:</label>
+          <input type="range" id="swipeSens" min="0.01" max="0.30" step="0.01" value="0.18" />
+          <span id="swipeSensVal">0.18</span>
+        </div>
+        <div id="wakeWrap" style="margin-top:8px;">
+          <label><input type="checkbox" id="wakeToggle" /> Keep screen awake</label>
+          <span id="wakeStatus" style="margin-left:8px;color:#8f8;">off</span>
+        </div>
+      </div>
+      <div class="status" id="status"></div>
+      <div id="sensorDebug" style="margin-top:6px;font-size:0.9em;color:#aaa;"></div>
+      <div id="secureBanner" style="display:none;margin-top:8px;padding:8px;background:#222;border:1px solid #444;color:#f99;font-size:0.9em;">
+        This page is not secure (HTTP). On iOS, motion permissions and clipboard may be blocked. Please open via HTTPS (e.g., Cloudflare Tunnel or ngrok) to enable the motion pop-up and copying logs.
+      </div>
+      <details style="margin-top:10px;">
+        <summary>Help & Device Tips</summary>
+        <div style="font-size:0.9em;color:#ccc; margin-top:6px;">
+          <p><strong>Motion requirements:</strong> Some Android phones require HTTPS (secure origin) for sensors. iOS requires an explicit permission tap.</p>
+          <p><strong>iOS (Safari):</strong> Tap Enable Motion. If denied, Settings → Safari → Motion & Orientation Access → Allow. You can also allow per-site via the “AA” menu in Safari.</p>
+          <p><strong>Android (Chrome):</strong> Use an HTTPS URL (e.g., Cloudflare Tunnel). If denied, Chrome → Settings → Site settings → Motion sensors → Allow, or tap the lock icon → Permissions → Sensors → Allow.</p>
+          <p><strong>Fallbacks:</strong> Switch Control Mode to Touch (swipe) if sensors are blocked.</p>
+          <p id="capLine" style="color:#bbb;">Capabilities: detecting…</p>
+        </div>
+      </details>
+
+      <details style="margin-top:10px;">
+        <summary>Sensor Test Panel</summary>
+        <div style="font-size:0.9em;color:#ccc; margin-top:6px;">
+          <button id="reqSensorsBtn">Request Sensors</button>
+          <div style="margin-top:6px;">
+            Permission: <span id="permState">unknown</span> | Using: <span id="usingState">n/a</span>
+          </div>
+          <div>
+            SecureContext: <span id="secureState"></span>
+          </div>
+          <div>
+            DeviceMotion: <span id="dmAvail"></span> | requestPermission: <span id="dmReq"></span>
+          </div>
+          <div>
+            DeviceOrientation: <span id="doAvail"></span> | requestPermission: <span id="doReq"></span>
+          </div>
+          <div style="margin-top:6px;">
+            devicemotion Hz: <span id="dmHz">0</span> | deviceorientation Hz: <span id="doHz">0</span>
+          </div>
+          <div>
+            Last motion: <span id="dmLast">-</span> | ax: <span id="dmAx">0</span>
+          </div>
+          <div>
+            Last orientation: <span id="doLast">-</span> | gamma: <span id="doGamma">0</span>
+          </div>
+          <div style="margin-top:10px;">
+            <button id="copyLogsBtn">Copy diagnostics/logs</button>
+            <button id="downloadLogsBtn" style="margin-left:8px;">Download logs (.txt)</button>
+            <span id="copyLogsStatus" style="margin-left:8px;color:#8f8;"> </span>
+          </div>
+        </div>
+      </details>
+    </main>
+    <script>
+      let ws;
+      const playerTag = document.getElementById('playerTag');
+      let playerNum = 0;
+      const params = new URLSearchParams(location.search);
+      const roomCodeParam = params.get('room') || '';
+      const tokenParam = params.get('token') || '';
+      const roomLine = document.getElementById('room');
+      const manualFields = document.getElementById('manualFields');
+      const roomInput = document.getElementById('roomInput');
+      const tokenInput = document.getElementById('tokenInput');
+      roomLine.textContent = `Room: ${roomCodeParam || '(none)'}`;
+      if (!roomCodeParam) {
+        manualFields.style.display = 'block';
+      }
+      // Remember last used room and token for auto-reconnect
+      let lastRoomCode = roomCodeParam;
+      let lastToken = tokenParam;
+      let reconnectAttempts = 0;
+      let reconnectTimer = null;
+
+      const statusEl = document.getElementById('status');
+      // Unified permission request executed during a user gesture (iOS Safari requires this)
+      async function requestSensorsViaGesture() {
+        const DM = window.DeviceMotionEvent;
+        const DO = window.DeviceOrientationEvent;
+        const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+        let motionGranted = false, orientationGranted = false;
+
+        try {
+          if (DO && typeof DO.requestPermission === 'function' && isIOS) {
+            const state = await DO.requestPermission();
+            orientationGranted = (state === 'granted');
+          }
+        } catch {}
+        try {
+          if (DM && typeof DM.requestPermission === 'function' && isIOS) {
+            const state = await DM.requestPermission();
+            motionGranted = (state === 'granted');
+          }
+        } catch {}
+
+        hasPermission = motionGranted || orientationGranted;
+        usingOrientation = !motionGranted && orientationGranted;
+
+        // Attach listeners only once
+        if (hasPermission && !motionAttached) {
+          if (usingOrientation) {
+            window.addEventListener('deviceorientation', handleOrientation, { passive: true });
+          } else {
+            window.addEventListener('devicemotion', handleMotion, { passive: true });
+          }
+          motionAttached = true;
+        }
+        return hasPermission;
+      }
+
+      document.getElementById('connectBtn').onclick = async () => {
+        // If an existing connection is open, close it first to avoid stale state
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.close(1000, 'reconnect'); } catch {}
+        }
+        // Prompt iOS motion/orientation permission on this user gesture
+        await requestSensorsViaGesture();
+        const roomCode = roomCodeParam || (roomInput ? roomInput.value.trim() : '');
+        const token = tokenParam || (tokenInput ? tokenInput.value.trim() : '');
+        if (!roomCode) { statusEl.textContent = 'Missing room code. If you didn\'t scan the QR, enter it above from the host screen.'; return; }
+        if (!token) { statusEl.textContent = 'Missing token. Please scan QR or paste the token above.'; return; }
+        const wsOrigin = location.origin.replace('http','ws');
+        const url = `${wsOrigin}/ws?role=controller&room=${encodeURIComponent(roomCode)}&token=${encodeURIComponent(token)}`;
+        lastRoomCode = roomCode; lastToken = token;
+        try {
+          logEvent && logEvent(`WS connecting: ${url}`);
+          ws = new WebSocket(url);
+        } catch (e) {
+          statusEl.textContent = `WebSocket init failed: ${e?.message || e}`;
+          logEvent && logEvent(`WS init error: ${e?.message || e}`);
+          return;
+        }
+        ws.onopen = () => {
+          statusEl.textContent = 'Connected';
+          logEvent && logEvent('WS open');
+          reconnectAttempts = 0; if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+          ws.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          // Heartbeat every 5 seconds
+          const hb = setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'heartbeat', ts: Date.now() }));
+              logEvent && logEvent('heartbeat -> server');
+            } else {
+              clearInterval(hb);
+            }
+          }, 5000);
+          // Auto-start streaming for non-sensor modes
+          if (typeof controlMode !== 'undefined' && controlMode !== 'motion') {
+            startStreaming();
+            statusEl.textContent = `Connected | Control mode: ${controlMode}`;
+          } else if (hasPermission) {
+            // If iOS permission was granted on Connect, start streaming motion right away
+            startStreaming();
+            statusEl.textContent = 'Connected | Motion enabled';
+          }
+        };
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'error') {
+            const code = msg.code || 'unknown_error';
+            statusEl.textContent = `Error: ${code}`;
+            logEvent && logEvent(`WS message error: ${code}`);
+            return;
+          }
+          if (msg.type === 'ack') {
+            if (msg.player) {
+              playerNum = Number(msg.player);
+              playerTag.textContent = `(Player ${playerNum})`;
+              statusEl.textContent = `Connected as Player ${playerNum}`;
+              logEvent && logEvent(`ack player=${playerNum}`);
+            }
+            return;
+          }
+          if (msg.type === 'pong') {
+            const now = Date.now();
+            const clientTs = Number(msg.ts || now);
+            const rtt = now - clientTs;
+            const serverTs = Number(msg.serverTs || now);
+            statusEl.textContent = `Connected | RTT ~${rtt}ms | serverTs=${serverTs}`;
+            logEvent && logEvent(`pong rtt=${rtt}ms`);
+          }
+        };
+        ws.onclose = (ev) => {
+          const code = ev?.code;
+          const reason = ev?.reason || '';
+          const clean = ev?.wasClean;
+          statusEl.textContent = `Disconnected${code ? ' ('+code+')' : ''}`;
+          logEvent && logEvent(`WS close: code=${code} clean=${clean} reason=${reason}`);
+          playerNum = 0; playerTag.textContent = ''; stopStreaming();
+          // Auto-reconnect with backoff (up to ~30s)
+          if (!reconnectTimer) {
+            reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+            const delay = Math.min(30000, 2000 * reconnectAttempts); // 2s,4s,6s,... up to 30s
+            logEvent && logEvent(`auto-reconnect in ${delay}ms (attempt ${reconnectAttempts})`);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              // Only reconnect if we still have room/token
+              const rc = lastRoomCode || roomInput.value;
+              const tk = lastToken || tokenInput.value;
+              if (rc && tk) {
+                connectBtn.click();
+              }
+            }, delay);
+          }
+        };
+        ws.onerror = (ev) => { statusEl.textContent = 'WebSocket error'; console.error('WS error', ev); logEvent && logEvent(`WS error: ${ev?.message || ev}`); };
+      };
+
+      // Motion Capture & Streaming (Sprint 3)
+      const permBtn = document.getElementById('permBtn');
+      const calBtn = document.getElementById('calBtn');
+      const modeSelect = document.getElementById('modeSelect');
+      const swipeSens = document.getElementById('swipeSens');
+      const swipeSensVal = document.getElementById('swipeSensVal');
+      const sensorDebug = document.getElementById('sensorDebug');
+      const capLine = document.getElementById('capLine');
+      const secureBanner = document.getElementById('secureBanner');
+      // Sensor panel elements
+      const reqSensorsBtn = document.getElementById('reqSensorsBtn');
+      const permStateEl = document.getElementById('permState');
+      const usingStateEl = document.getElementById('usingState');
+      const secureStateEl = document.getElementById('secureState');
+      const dmAvailEl = document.getElementById('dmAvail');
+      const dmReqEl = document.getElementById('dmReq');
+      const doAvailEl = document.getElementById('doAvail');
+      const doReqEl = document.getElementById('doReq');
+      const dmHzEl = document.getElementById('dmHz');
+      const doHzEl = document.getElementById('doHz');
+      const dmLastEl = document.getElementById('dmLast');
+      const dmAxEl = document.getElementById('dmAx');
+      const doLastEl = document.getElementById('doLast');
+      const doGammaEl = document.getElementById('doGamma');
+      const copyLogsBtn = document.getElementById('copyLogsBtn');
+      const downloadLogsBtn = document.getElementById('downloadLogsBtn');
+      const copyLogsStatus = document.getElementById('copyLogsStatus');
+      const wakeToggle = document.getElementById('wakeToggle');
+      const wakeStatus = document.getElementById('wakeStatus');
+
+      let hasPermission = false;
+      let motionAttached = false;
+      let usingOrientation = false;
+      let controlMode = 'motion';
+      let neutral = 0; // calibration baseline
+      let velocityY = 0;
+      let lastTs = 0;
+      // Streaming loop managed via requestAnimationFrame to avoid mobile timer throttling
+      let streamTimer = false;
+      let rafId = 0;
+      let latestAccelX = 0; // use lateral movement mapped to vertical paddle
+      let latestTiltGamma = 0; // orientation fallback (degrees)
+      let lastMotionTs = 0;
+      let lastOrientTs = 0;
+      let dmCount = 0;
+      let doCount = 0;
+      let pointerActive = false;
+      let lastPointerY = 0;
+      let lastVYDebug = 0;
+      let swipeSensitivity = Number(swipeSens?.value || 0.12);
+      // Simple diagnostics logger
+      const logs = [];
+      function logEvent(msg) {
+        const t = new Date().toISOString();
+        logs.push(`[${t}] ${msg}`);
+        if (logs.length > 2000) logs.shift();
+      }
+
+      // Wake Lock (prevent auto-lock)
+      let wakeLock = null;
+      async function requestWakeLock() {
+        if ('wakeLock' in navigator) {
+          try {
+            wakeLock = await navigator.wakeLock.request('screen');
+            if (wakeStatus) wakeStatus.textContent = 'on';
+            wakeLock.addEventListener('release', () => { if (wakeStatus) wakeStatus.textContent = 'off'; });
+            logEvent('wakeLock: granted');
+          } catch (e) {
+            if (wakeStatus) wakeStatus.textContent = 'failed';
+            logEvent(`wakeLock error: ${e?.message || e}`);
+          }
+        } else {
+          if (wakeStatus) wakeStatus.textContent = 'unsupported';
+          logEvent('wakeLock: unsupported');
+        }
+      }
+      function releaseWakeLock() {
+        try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch {}
+      }
+
+      function startStreaming() {
+        // Require active WebSocket connection to the room
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          statusEl.textContent = 'Not connected to room. Tap Connect first.';
+          return;
+        }
+        if (streamTimer) return;
+        streamTimer = true;
+        lastTs = performance.now();
+        const friction = 0.92;
+        const gain = 1.0; // sensitivity tuning can be added later
+        const loop = () => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
+            stopStreaming();
+            return;
+          }
+          const now = performance.now();
+          const dt = (now - lastTs) / 1000; // seconds
+          lastTs = now;
+          if (controlMode === 'motion') {
+            const accel = latestAccelX - neutral;
+            velocityY = (velocityY + (accel * gain * dt)) * friction;
+          } else {
+            // touch: apply friction only; velocityY updated by pointer events
+            velocityY = velocityY * friction;
+          }
+          const payload = { type: 'motion', vY: velocityY, ts: Date.now() };
+          try { ws.send(JSON.stringify(payload)); logEvent('motion -> server'); } catch {}
+          rafId = requestAnimationFrame(loop);
+        };
+        rafId = requestAnimationFrame(loop);
+      }
+
+      function stopStreaming() {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        streamTimer = false;
+        lastTs = 0; velocityY = 0;
+      }
+
+      function handleMotion(e) {
+        // Use accelerationIncludingGravity with a simple baseline; refine later with orientation
+        const ax = e.accelerationIncludingGravity?.x ?? 0;
+        latestAccelX = ax;
+        lastMotionTs = Date.now();
+        sensorDebug.textContent = `devicemotion: ax=${ax.toFixed(3)}g | last=${new Date(lastMotionTs).toLocaleTimeString()}`;
+        dmCount++;
+        if (dmLastEl) dmLastEl.textContent = new Date(lastMotionTs).toLocaleTimeString();
+        if (dmAxEl) dmAxEl.textContent = ax.toFixed(3);
+      }
+
+      function handleOrientation(e) {
+        // gamma: left/right tilt in degrees (-90..90). Map to pseudo-accel.
+        const gamma = (typeof e.gamma === 'number') ? e.gamma : 0;
+        latestTiltGamma = gamma;
+        // Approximate lateral acceleration from tilt: ax ~= g * sin(theta)
+        const g = 9.81;
+        const radians = gamma * Math.PI / 180;
+        latestAccelX = g * Math.sin(radians);
+        lastOrientTs = Date.now();
+        sensorDebug.textContent = `deviceorientation: gamma=${gamma.toFixed(1)}° → ax=${latestAccelX.toFixed(3)} m/s² | last=${new Date(lastOrientTs).toLocaleTimeString()}`;
+        doCount++;
+        if (doLastEl) doLastEl.textContent = new Date(lastOrientTs).toLocaleTimeString();
+        if (doGammaEl) doGammaEl.textContent = gamma.toFixed(1);
+      }
+
+      async function requestPermissionIfNeeded() {
+        const DM = window.DeviceMotionEvent;
+        const DO = window.DeviceOrientationEvent;
+        let motionGranted = false;
+        let orientationGranted = false;
+        const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+        const isAndroid = /Android/i.test(navigator.userAgent);
+
+        if (DM) {
+          if (typeof DM.requestPermission === 'function') {
+            try {
+              const state = await DM.requestPermission();
+              motionGranted = (state === 'granted');
+            } catch (e) { motionGranted = false; }
+          } else {
+            motionGranted = true; // Android/others: no explicit permission API
+          }
+        }
+
+        if (DO) {
+          if (typeof DO.requestPermission === 'function') {
+            try {
+              const state = await DO.requestPermission();
+              orientationGranted = (state === 'granted');
+            } catch (e) { orientationGranted = false; }
+          } else {
+            orientationGranted = true;
+          }
+        }
+
+        hasPermission = motionGranted || orientationGranted;
+        usingOrientation = !motionGranted && orientationGranted;
+
+        if (hasPermission) {
+          statusEl.textContent = usingOrientation ? 'Orientation permission granted (fallback)' : 'Motion permission granted';
+          return true;
+        }
+        if (isIOS) {
+          statusEl.textContent = 'Motion permission denied. On iOS: Settings > Safari > Motion & Orientation Access (enable), then tap Enable Motion again. You may also allow per-site via the "AA" menu.';
+        } else if (isAndroid) {
+          statusEl.textContent = 'Motion permission denied or unavailable. On Android Chrome: Settings → Site settings → Motion sensors → Allow (or tap lock icon → Permissions → Sensors → Allow). If still blocked, try using HTTPS (via tunnel) or switch to Touch mode.';
+        } else {
+          statusEl.textContent = 'Motion permission denied or unavailable in this browser. Try allowing Motion/Orientation permissions, use HTTPS, or switch to Touch mode.';
+        }
+        // Fall back to Touch mode automatically for usability
+        controlMode = 'touch';
+        modeSelect.value = 'touch';
+        statusEl.textContent += ' Switched to Touch mode (swipe to control).';
+        return false;
+      }
+
+      permBtn.onclick = async () => {
+        // Surface helpful pop-up on Android when not secure (no native permission dialog exists)
+        const isAndroid = /Android/i.test(navigator.userAgent);
+        if (isAndroid && !window.isSecureContext) {
+          alert('Motion sensors on Android require a secure (HTTPS) connection.\n\nPlease use an HTTPS URL (e.g., via Cloudflare Tunnel or ngrok), then tap Enable Motion again.\n\nFallback: Use Touch or Buttons mode.');
+        }
+        statusEl.textContent = 'Requesting motion permission…';
+        const granted = await requestPermissionIfNeeded();
+        if (granted) {
+          if (!motionAttached) {
+            if (usingOrientation) {
+              window.addEventListener('deviceorientation', handleOrientation, { passive: true });
+            } else {
+              window.addEventListener('devicemotion', handleMotion, { passive: true });
+            }
+            motionAttached = true;
+          }
+          statusEl.textContent = 'Motion enabled — streaming started.';
+        } else {
+          // If permissions not granted, ensure we can still play via touch/buttons
+          if (controlMode === 'motion') {
+            controlMode = 'touch';
+            const sel = document.getElementById('modeSelect');
+            if (sel) sel.value = 'touch';
+          }
+          statusEl.textContent = `Control mode: ${controlMode} (no sensors)`;
+        }
+        // If connected, start streaming (motion or touch)
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          startStreaming();
+        } else {
+          statusEl.textContent += ' (Connect to start sending inputs)';
+        }
+      };
+
+      // Sensor Test Panel: request via button
+      if (reqSensorsBtn) {
+        reqSensorsBtn.onclick = async () => {
+          statusEl.textContent = 'Requesting motion permission…';
+          const granted = await requestPermissionIfNeeded();
+          permStateEl.textContent = granted ? 'granted' : 'denied/unavailable';
+          usingStateEl.textContent = usingOrientation ? 'orientation' : (granted ? 'motion' : 'none');
+        };
+      }
+
+      calBtn.onclick = () => {
+        neutral = latestAccelX;
+        statusEl.textContent = 'Neutral calibrated';
+      };
+
+      // Control mode switching
+      modeSelect.onchange = () => {
+        controlMode = modeSelect.value;
+        statusEl.textContent = `Control mode: ${controlMode}`;
+        // For touch/buttons, start streaming immediately if connected
+        if (ws && ws.readyState === WebSocket.OPEN && controlMode !== 'motion' && !streamTimer) {
+          startStreaming();
+        }
+      };
+
+      // Touch mode: swipe to control paddle
+      document.body.addEventListener('pointerdown', (e) => {
+        if (controlMode !== 'touch') return;
+        pointerActive = true;
+        lastPointerY = e.clientY;
+        try { e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId); } catch {}
+      });
+      // Coalesced pointer events + smoothing to improve fast swipe consistency
+      let swipeSmoothing = 0.25;
+      document.body.addEventListener('pointermove', (e) => {
+        if (controlMode !== 'touch' || !pointerActive) return;
+        let dy = 0;
+        if (typeof e.getCoalescedEvents === 'function') {
+          const events = e.getCoalescedEvents();
+          for (const ce of events) {
+            dy += (ce.clientY - lastPointerY);
+            lastPointerY = ce.clientY;
+          }
+        } else {
+          dy = e.clientY - lastPointerY;
+          lastPointerY = e.clientY;
+        }
+        const targetV = Math.max(-6, Math.min(6, dy * swipeSensitivity));
+        velocityY = (1 - swipeSmoothing) * velocityY + swipeSmoothing * targetV;
+      });
+      document.body.addEventListener('pointerup', () => {
+        if (controlMode !== 'touch') return;
+        pointerActive = false;
+        velocityY = 0;
+      });
+
+      // Swipe sensitivity slider
+      if (swipeSens) {
+        swipeSens.addEventListener('input', () => {
+          swipeSensitivity = Number(swipeSens.value);
+          swipeSensVal.textContent = swipeSensitivity.toFixed(2);
+        });
+        swipeSensVal.textContent = swipeSensitivity.toFixed(2);
+      }
+
+      // Swipe smoothing slider
+      // UI: add after existing sensitivity controls
+      (function addSmoothingSlider(){
+        const wrap = document.createElement('div');
+        wrap.style.marginTop = '8px';
+        wrap.innerHTML = '<label for="swipeSmooth">Swipe smoothing:</label> <input type="range" id="swipeSmooth" min="0" max="0.9" step="0.05" value="0.25" /> <span id="swipeSmoothVal">0.25</span>';
+        const sensWrap = document.getElementById('swipeSensWrap');
+        if (sensWrap && sensWrap.parentNode) {
+          sensWrap.parentNode.insertBefore(wrap, sensWrap.nextSibling);
+        }
+        const swipeSmooth = wrap.querySelector('#swipeSmooth');
+        const swipeSmoothVal = wrap.querySelector('#swipeSmoothVal');
+        if (swipeSmooth) {
+          swipeSmooth.addEventListener('input', () => {
+            swipeSmoothing = Number(swipeSmooth.value);
+            swipeSmoothVal.textContent = swipeSmoothing.toFixed(2);
+          });
+          swipeSmoothVal.textContent = swipeSmoothing.toFixed(2);
+        }
+      })();
+
+      // Pause streaming when page is hidden; resume when visible
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          stopStreaming();
+        } else {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            if (controlMode !== 'motion' || hasPermission) {
+              startStreaming();
+            }
+          }
+        }
+      });
+      window.addEventListener('beforeunload', () => { stopStreaming(); });
+
+      // Capability line
+      (function updateCapabilities(){
+        const isSecure = window.isSecureContext;
+        const hasDM = !!window.DeviceMotionEvent;
+        const hasDO = !!window.DeviceOrientationEvent;
+        const ua = navigator.userAgent;
+        if (capLine) {
+          capLine.textContent = `SecureContext=${isSecure} | DeviceMotion=${hasDM} | DeviceOrientation=${hasDO} | UA=${ua}`;
+        }
+        if (secureStateEl) secureStateEl.textContent = String(isSecure);
+        if (dmAvailEl) dmAvailEl.textContent = String(hasDM);
+        if (doAvailEl) doAvailEl.textContent = String(hasDO);
+        const DM = window.DeviceMotionEvent; const DO = window.DeviceOrientationEvent;
+        if (dmReqEl) dmReqEl.textContent = (DM && typeof DM.requestPermission === 'function') ? 'yes' : 'no';
+        if (doReqEl) doReqEl.textContent = (DO && typeof DO.requestPermission === 'function') ? 'yes' : 'no';
+        if (permStateEl) permStateEl.textContent = hasPermission ? 'granted' : 'not requested/denied';
+        if (usingStateEl) usingStateEl.textContent = usingOrientation ? 'orientation' : (hasPermission ? 'motion' : 'none');
+        // Hz timers
+        setInterval(() => { if (dmHzEl) { dmHzEl.textContent = String(dmCount); dmCount = 0; } }, 1000);
+        setInterval(() => { if (doHzEl) { doHzEl.textContent = String(doCount); doCount = 0; } }, 1000);
+        if (secureBanner) secureBanner.style.display = isSecure ? 'none' : 'block';
+      })();
+
+      // Wake toggle wiring
+      if (wakeToggle) {
+        wakeToggle.addEventListener('change', async () => {
+          if (wakeToggle.checked) {
+            await requestWakeLock();
+          } else {
+            releaseWakeLock();
+          }
+        });
+      }
+      // Re-acquire wake lock when page becomes visible again
+      document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState === 'visible' && wakeToggle && wakeToggle.checked) {
+          await requestWakeLock();
+        }
+      });
+
+      // Copy logs button with fallback for non-secure contexts/iOS limitations
+      if (copyLogsBtn) {
+        copyLogsBtn.onclick = async () => {
+          const blob = logs.join('\n');
+          // Try modern Clipboard API first
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+              await navigator.clipboard.writeText(blob);
+              if (copyLogsStatus) { copyLogsStatus.textContent = 'Copied to clipboard'; setTimeout(() => { copyLogsStatus.textContent = ''; }, 3000); }
+              return;
+            } catch (e) {
+              // fall through to legacy
+            }
+          }
+          // Legacy fallback: create temporary textarea and execCommand('copy')
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = blob;
+            ta.style.position = 'fixed';
+            ta.style.top = '0';
+            ta.style.left = '0';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            if (ok) {
+              if (copyLogsStatus) { copyLogsStatus.textContent = 'Copied to clipboard'; setTimeout(() => { copyLogsStatus.textContent = ''; }, 3000); }
+            } else {
+              if (copyLogsStatus) { copyLogsStatus.textContent = 'Copy failed'; setTimeout(() => { copyLogsStatus.textContent = ''; }, 3000); }
+            }
+          } catch (e) {
+            if (copyLogsStatus) { copyLogsStatus.textContent = 'Copy failed'; setTimeout(() => { copyLogsStatus.textContent = ''; }, 3000); }
+          }
+        };
+      }
+
+      // Download logs as .txt (works even when clipboard is blocked)
+      if (downloadLogsBtn) {
+        downloadLogsBtn.onclick = () => {
+          const text = logs.join('\n');
+          const blob = new Blob([text], { type: 'text/plain' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `pongy-controller-logs-${Date.now()}.txt`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          if (copyLogsStatus) { copyLogsStatus.textContent = 'Downloaded logs'; setTimeout(() => { copyLogsStatus.textContent = ''; }, 3000); }
+        };
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+# OS/IDE artifacts
+.DS_Store
+Thumbs.db
+
+# Docker files
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose*.yml
+*.dockerfile
+docker/
+compose/
+
+# Markdown (docs)
+*.md

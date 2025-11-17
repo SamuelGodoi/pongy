@@ -1,0 +1,291 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pongy Host</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+      header { padding: 12px; background: #222; border-bottom: 1px solid #333; }
+      main { display: flex; gap: 24px; padding: 16px; }
+      #canvas { background: #000; border: 1px solid #444; }
+      .panel { min-width: 300px; }
+      button { padding: 8px 12px; }
+      code { background: #222; padding: 2px 4px; }
+      .debug { font-size: 12px; line-height: 1.4; white-space: pre; }
+      label { display: inline-block; margin-top: 8px; }
+      input[type="number"] { width: 80px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Pongy Host</h1>
+    </header>
+    <main>
+      <section class="panel">
+        <button id="createRoomBtn">Create Room</button>
+        <div id="roomInfo"></div>
+        <h3>Connections</h3>
+        <ul id="connections"></ul>
+        <h3>QR (Join URL)</h3>
+        <div id="qr"></div>
+        <p>Controller URL: <code id="joinUrl"></code></p>
+        <div style="margin-top:8px;">
+          <label>Base URL (optional): <input type="text" id="lanIpInput" placeholder="e.g., 192.168.1.222 or https://abc.trycloudflare.com" /></label>
+          <p style="font-size:12px;color:#bbb;">Enter either your LAN IP (e.g., 192.168.1.222) or a full public URL (e.g., https://abc.trycloudflare.com). The join link will be built from this base.</p>
+        </div>
+        <hr />
+        <div style="margin-bottom:8px;">
+          <button id="startBtn">Start Game</button>
+          <button id="resetBtn">Reset Match</button>
+          <span style="margin-left:12px;">Score — P1: <span id="score1">0</span> | P2: <span id="score2">0</span></span>
+        </div>
+        <label><input type="checkbox" id="debugToggle" /> Show debug overlay</label>
+        <div class="debug" id="debugInfo"></div>
+        <div>
+          <label>Alpha (EMA): <input type="number" id="alphaInput" min="0.01" max="0.99" step="0.01" value="0.50" /></label>
+          <label>Friction: <input type="number" id="frictionInput" min="0.60" max="0.99" step="0.01" value="0.94" /></label>
+          <label>Sensitivity: <input type="number" id="sensInput" min="0.1" max="5" step="0.1" value="1.0" /></label>
+        </div>
+      </section>
+      <section>
+        <canvas id="canvas" width="640" height="360"></canvas>
+      </section>
+    </main>
+    <script>
+      // QR Code library (CDN) for generating join QR
+      const loadQrLib = new Promise((resolve) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js';
+        s.onload = resolve;
+        document.head.appendChild(s);
+      });
+      let ws;
+      let roomCode;
+      const conns = new Map();
+      // Tunables
+      const alphaInput = document.getElementById('alphaInput');
+      const frictionInput = document.getElementById('frictionInput');
+      const sensInput = document.getElementById('sensInput');
+      const debugToggle = document.getElementById('debugToggle');
+      const debugInfo = document.getElementById('debugInfo');
+
+      const createRoomBtn = document.getElementById('createRoomBtn');
+      const roomInfo = document.getElementById('roomInfo');
+      const connectionsList = document.getElementById('connections');
+      const joinUrlEl = document.getElementById('joinUrl');
+      const qrEl = document.getElementById('qr');
+      const lanIpInput = document.getElementById('lanIpInput');
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas.getContext('2d');
+
+      // Per-player input pipeline state
+      const inputs = {
+        1: { vYRaw: 0, vYSmooth: 0, lastMsgTs: 0, paddleY: canvas.height/2, lastHostLat: 0 },
+        2: { vYRaw: 0, vYSmooth: 0, lastMsgTs: 0, paddleY: canvas.height/2, lastHostLat: 0 }
+      };
+
+      // Game state (Sprint 5)
+      let playing = false;
+      let score1 = 0;
+      let score2 = 0;
+      const score1El = document.getElementById('score1');
+      const score2El = document.getElementById('score2');
+      const startBtn = document.getElementById('startBtn');
+      const resetBtn = document.getElementById('resetBtn');
+      const BALL_RADIUS = 4;
+      let ballX = canvas.width/2;
+      let ballY = canvas.height/2;
+      let ballVX = 180; // px/s, rightwards initially
+      let ballVY = 60;  // px/s
+      const PADDLE_W = 10;
+      const PADDLE_H = 60;
+      const P1_X = 20;
+      const P2_X = (canvas.width - 30);
+      const MAX_BALL_SPEED = 360; // cap speed
+      const SERVE_DELAY_MS = 800;
+
+      function serveBall(direction) {
+        ballX = canvas.width/2;
+        ballY = canvas.height/2;
+        const baseSpeed = 180;
+        ballVX = (direction === 'right' ? baseSpeed : -baseSpeed);
+        ballVY = (Math.random()*2-1) * 90;
+      }
+
+      function startGame() {
+        if (!roomCode) return; // encourage creating room first
+        playing = true;
+      }
+
+      function resetMatch() {
+        playing = false;
+        score1 = 0; score2 = 0;
+        score1El.textContent = String(score1);
+        score2El.textContent = String(score2);
+        serveBall(Math.random() < 0.5 ? 'left' : 'right');
+      }
+
+      startBtn.onclick = () => startGame();
+      resetBtn.onclick = () => resetMatch();
+
+      function clamp(val, min, max) { return Math.max(min, Math.min(max, val)); }
+
+      let lastFrameTs = performance.now();
+      function drawField(now) {
+        const dt = Math.max(0.001, (now - lastFrameTs) / 1000);
+        lastFrameTs = now;
+        // Update paddles from input pipeline each frame
+        const alpha = Number(alphaInput.value || 0.25);
+        const friction = Number(frictionInput.value || 0.92);
+        const sens = Number(sensInput.value || 1.0);
+        for (const player of [1,2]) {
+          const st = inputs[player];
+          // Data gap handling: freeze/decay if no recent data
+          const age = now - st.lastMsgTs;
+          let raw = st.vYRaw * sens;
+          if (age > 200) {
+            raw = 0;
+          }
+          // EMA smoothing then friction/damping
+          st.vYSmooth = alpha * raw + (1 - alpha) * st.vYSmooth;
+          st.vYSmooth *= friction;
+          st.paddleY = clamp(st.paddleY + st.vYSmooth, 0, canvas.height);
+        }
+
+        // Game update (ball physics)
+        if (playing) {
+          // Integrate ball
+          ballX += ballVX * dt;
+          ballY += ballVY * dt;
+          // Top/bottom bounce
+          if (ballY < BALL_RADIUS) { ballY = BALL_RADIUS; ballVY = -ballVY; }
+          if (ballY > canvas.height - BALL_RADIUS) { ballY = canvas.height - BALL_RADIUS; ballVY = -ballVY; }
+          // Paddle rectangles
+          const p1Top = inputs[1].paddleY - PADDLE_H/2;
+          const p1Bottom = inputs[1].paddleY + PADDLE_H/2;
+          const p2Top = inputs[2].paddleY - PADDLE_H/2;
+          const p2Bottom = inputs[2].paddleY + PADDLE_H/2;
+          // Left paddle collision
+          if (ballX - BALL_RADIUS <= P1_X + PADDLE_W && ballX - BALL_RADIUS >= P1_X) {
+            if (ballY >= p1Top && ballY <= p1Bottom && ballVX < 0) {
+              ballX = P1_X + PADDLE_W + BALL_RADIUS;
+              const rel = (ballY - inputs[1].paddleY) / (PADDLE_H/2); // -1..1
+              ballVX = Math.min(MAX_BALL_SPEED, Math.abs(ballVX) * 1.05) * 1; // reflect right
+              ballVY += rel * 100; // add angle based on hit position
+            }
+          }
+          // Right paddle collision
+          if (ballX + BALL_RADIUS >= P2_X && ballX + BALL_RADIUS <= P2_X + PADDLE_W) {
+            if (ballY >= p2Top && ballY <= p2Bottom && ballVX > 0) {
+              ballX = P2_X - BALL_RADIUS;
+              const rel = (ballY - inputs[2].paddleY) / (PADDLE_H/2); // -1..1
+              ballVX = -Math.min(MAX_BALL_SPEED, Math.abs(ballVX) * 1.05);
+              ballVY += rel * 100;
+            }
+          }
+          // Scoring
+          if (ballX < -BALL_RADIUS) {
+            // Player 2 scores
+            score2++; score2El.textContent = String(score2);
+            playing = false;
+            setTimeout(() => { serveBall('right'); playing = true; }, SERVE_DELAY_MS);
+          } else if (ballX > canvas.width + BALL_RADIUS) {
+            // Player 1 scores
+            score1++; score1El.textContent = String(score1);
+            playing = false;
+            setTimeout(() => { serveBall('left'); playing = true; }, SERVE_DELAY_MS);
+          }
+        }
+
+        // Render
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.strokeStyle = '#555';
+        ctx.beginPath();
+        ctx.moveTo(canvas.width/2,0);
+        ctx.lineTo(canvas.width/2, canvas.height);
+        ctx.stroke();
+        // Paddles
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(P1_X, inputs[1].paddleY - PADDLE_H/2, PADDLE_W, PADDLE_H);
+        ctx.fillStyle = '#0ff';
+        ctx.fillRect(P2_X, inputs[2].paddleY - PADDLE_H/2, PADDLE_W, PADDLE_H);
+        // Ball
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(ballX, ballY, BALL_RADIUS, 0, Math.PI*2);
+        ctx.fill();
+
+        if (debugToggle.checked) {
+          debugInfo.textContent =
+            `P1: raw=${inputs[1].vYRaw.toFixed(3)} smooth=${inputs[1].vYSmooth.toFixed(3)} y=${inputs[1].paddleY.toFixed(1)} hostLat=${(inputs[1].lastHostLat||0).toFixed(1)}ms\n`+
+            `P2: raw=${inputs[2].vYRaw.toFixed(3)} smooth=${inputs[2].vYSmooth.toFixed(3)} y=${inputs[2].paddleY.toFixed(1)} hostLat=${(inputs[2].lastHostLat||0).toFixed(1)}ms`;
+        } else {
+          debugInfo.textContent = '';
+        }
+      }
+
+      function loop(now) { drawField(now || performance.now()); requestAnimationFrame(loop); }
+      loop();
+
+      createRoomBtn.onclick = async () => {
+        const res = await fetch('/api/create_room');
+        const data = await res.json();
+        roomCode = data.code;
+        roomInfo.textContent = `Room Code: ${roomCode}`;
+        const lanIp = (lanIpInput && lanIpInput.value || '').trim();
+        let base;
+        if (lanIp) {
+          if (lanIp.startsWith('http://') || lanIp.startsWith('https://')) {
+            base = lanIp;
+          } else {
+            base = `http://${lanIp}:8090`;
+          }
+        } else {
+          base = location.origin;
+        }
+        const url = `${base}/controller.html?room=${roomCode}&token=${data.token}`;
+        joinUrlEl.textContent = url;
+        qrEl.innerHTML = '';
+        await loadQrLib;
+        try {
+          new QRCode(qrEl, { text: url, width: 160, height: 160, colorDark: '#000000', colorLight: '#ffffff' });
+        } catch (e) {
+          qrEl.textContent = 'QR failed to render';
+        }
+        ws = new WebSocket(`${location.origin.replace('http','ws')}/ws?role=host&room=${roomCode}`);
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'controller_status') {
+            const id = `Player ${msg.player}`;
+            conns.set(id, msg.status);
+            renderConns();
+            return;
+          }
+          if (msg.type === 'motion') {
+            const p = Number(msg.player);
+            if (p === 1 || p === 2) {
+              const now = performance.now();
+              inputs[p].vYRaw = Number(msg.vY || 0);
+              inputs[p].lastMsgTs = now;
+              if (msg.serverTs) {
+                const hostLat = now - (Number(msg.serverTs) / 1e6);
+                inputs[p].lastHostLat = Math.max(0, hostLat);
+              }
+            }
+            return;
+          }
+        };
+      };
+
+      function renderConns() {
+        connectionsList.innerHTML = '';
+        for (const [id, role] of conns.entries()) {
+          const li = document.createElement('li');
+          li.textContent = `${id}: ${role}`;
+          connectionsList.appendChild(li);
+        }
+      }
+    </script>
+  </body>
+</html>
